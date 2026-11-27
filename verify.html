@@ -78,38 +78,22 @@
     </div>
     <script src="https://cdn.jsdelivr.net/npm/particles.js@2.0.0/particles.min.js"></script>
     <script>
-        const API_URL = "https://api.deepsaviors.xyz/api/verify";
-        const CLIENT_ID = "1530945491863339048";
-        const REDIRECT_URI = "https://www.deepsaviors.xyz/verify";
+        const API_BASE = "https://api.deepsaviors.xyz";
+        const API_URL = `${API_BASE}/api/verify`;
+        // The bot always links to /verify; the API only accepts that path as a login return target.
+        const VERIFY_PAGE = "https://www.deepsaviors.xyz/verify";
 
         let token, guildId, userId, sig;
-        let discordToken = null;
 
         function parseParams() {
-            // Try query string first
             const urlParams = new URLSearchParams(window.location.search);
             token = urlParams.get('token');
             guildId = urlParams.get('guild');
             userId = urlParams.get('user');
             sig = urlParams.get('sig');
-
-            // Parse from hash if returning from Discord OAuth
-            const hash = window.location.hash.substring(1);
-            if (hash) {
-                const hashParams = new URLSearchParams(hash);
-                discordToken = hashParams.get('access_token');
-                const state = hashParams.get('state');
-                
-                if (state) {
-                    const stateParams = new URLSearchParams(decodeURIComponent(state));
-                    if (stateParams.get('token')) token = stateParams.get('token');
-                    if (stateParams.get('guild')) guildId = stateParams.get('guild');
-                    if (stateParams.get('user')) userId = stateParams.get('user');
-                    if (stateParams.get('sig')) sig = stateParams.get('sig');
-                    
-                    // Clean URL to hide token, restore original query params
-                    window.history.replaceState(null, null, window.location.pathname + decodeURIComponent(state));
-                }
+            // Drop any leftover OAuth fragment from the old flow.
+            if (window.location.hash) {
+                window.history.replaceState(null, '', window.location.pathname + window.location.search);
             }
         }
 
@@ -226,46 +210,88 @@
             return { hash: primary || fallback, method: primary ? 'fpjs' : 'fallback', fallbackHash: fallback };
         }
 
-        // === NONCE GENERATOR ===
-        function generateNonce() {
-            const arr = new Uint8Array(16);
-            crypto.getRandomValues(arr);
-            return Array.from(arr, b => b.toString(16).padStart(2,'0')).join('');
+        // === AUTOMATION / CONSISTENCY SIGNALS ===
+        function collectSignals() {
+            const ua = navigator.userAgent || "";
+            let tzOffsetMismatch = false;
+            try {
+                // A spoofed timezone name often disagrees with the real UTC offset.
+                const tz = Intl.DateTimeFormat().resolvedOptions().timeZone;
+                const now = new Date();
+                const inTz = new Date(now.toLocaleString('en-US', { timeZone: tz }));
+                const inUtc = new Date(now.toLocaleString('en-US', { timeZone: 'UTC' }));
+                const expected = Math.round((inUtc - inTz) / 60000);
+                tzOffsetMismatch = Math.abs(expected - now.getTimezoneOffset()) > 1;
+            } catch (e) {}
+            return {
+                webdriver: navigator.webdriver === true,
+                headless: /HeadlessChrome|PhantomJS|Puppeteer|Playwright/i.test(ua),
+                tzOffsetMismatch: tzOffsetMismatch
+            };
+        }
+
+        function loginUrl() {
+            const back = `${VERIFY_PAGE}${window.location.search}`;
+            return `${API_BASE}/auth/login?return_to=${encodeURIComponent(back)}`;
+        }
+
+        async function getSession() {
+            try {
+                const res = await fetch(`${API_BASE}/auth/session`, { credentials: 'include' });
+                if (res.ok) return await res.json();
+            } catch (e) {
+                return { offline: true };
+            }
+            return null;
+        }
+
+        function setButton(text, icon, onClick) {
+            btn.disabled = false;
+            btn.classList.remove('loading');
+            btn.style.display = '';
+            btnText.innerText = text;
+            if (icon) shieldIcon.className = icon;
+            btn.onclick = onClick;
         }
 
         async function init() {
             parseParams();
-            
+
             particlesJS("particles-js", {
                 particles: { number:{value:40,density:{enable:true,value_area:800}}, color:{value:"#07ac93"}, shape:{type:"circle"}, opacity:{value:0.3,random:true}, size:{value:3,random:true}, line_linked:{enable:true,distance:150,color:"#07ac93",opacity:0.2,width:1}, move:{enable:true,speed:1,direction:"none",random:true,out_mode:"out"} },
                 interactivity: { detect_on:"canvas", events:{onhover:{enable:true,mode:"grab"},onclick:{enable:false},resize:true}, modes:{grab:{distance:140,line_linked:{opacity:0.5}}} },
                 retina_detect: true
             });
 
-            // Validate all required params including signature
             if (!token || !guildId || !userId || !sig) {
                 showError("Invalid or tampered verification link.");
-                descText.innerText = "Missing required parameters. Please request a new link in Discord.";
+                descText.innerText = "Missing required parameters. Run /verify in the server for a new link.";
                 btn.style.display = 'none';
                 return;
             }
-            if (localStorage.getItem(`verified_${token}`)) {
-                showSuccess();
+
+            const session = await getSession();
+            if (session && session.offline) {
+                showError("Can't reach the verification server. It may be restarting, or a browser shield or extension is blocking api.deepsaviors.xyz. Try again in a minute.", true);
+                setButton("Retry", "fas fa-rotate-right verify-shield", () => window.location.reload());
+                return;
+            }
+            if (!session || !session.user) {
+                descText.innerText = "First, log in with the Discord account that requested this link.";
+                setButton("Login with Discord", "fab fa-discord verify-shield", () => { window.location.href = loginUrl(); });
+                return;
+            }
+            if (String(session.user.id) !== String(userId)) {
+                const name = session.user.global_name || session.user.username || "another account";
+                showError(`You're logged in as ${name}, but this link is for a different Discord account.`, true);
+                setButton("Switch Account", "fab fa-discord verify-shield", async () => {
+                    try { await fetch(`${API_BASE}/auth/logout`, { method: 'POST', credentials: 'include' }); } catch (e) {}
+                    window.location.href = loginUrl();
+                });
                 return;
             }
 
-            if (!discordToken) {
-                btn.disabled = false;
-                btnText.innerText = "Login with Discord";
-                shieldIcon.className = "fab fa-discord verify-shield";
-                btn.onclick = () => {
-                    const stateStr = encodeURIComponent(window.location.search);
-                    const oauthUrl = `https://discord.com/api/oauth2/authorize?client_id=${CLIENT_ID}&redirect_uri=${encodeURIComponent(REDIRECT_URI)}&response_type=token&scope=identify&state=${stateStr}`;
-                    window.location.href = oauthUrl;
-                };
-                return;
-            }
-
+            descText.innerText = `Logged in as ${session.user.global_name || session.user.username}. Press verify to finish.`;
             btn.onclick = verify;
             let countdown = 3;
             btnText.innerText = `Please wait ${countdown}s...`;
@@ -284,7 +310,10 @@
             if (fpPromise) fpPromise.catch(() => {});
         }
 
+        let submitting = false;
         async function verify() {
+            if (submitting) return;
+            submitting = true;
             btn.disabled = true;
             btn.classList.add('loading');
             btnText.innerText = "Analyzing Browser...";
@@ -294,93 +323,91 @@
 
             try {
                 const fp = await getFingerprint();
-                const nonce = generateNonce();
-                
                 let tz = "Unknown";
                 try { tz = Intl.DateTimeFormat().resolvedOptions().timeZone; } catch(e) {}
-                
+
                 const browserMeta = {
                     userAgent: (navigator.userAgent || "").substring(0, 250),
                     timezone: tz,
                     screen: `${window.screen.width || 0}x${window.screen.height || 0}`,
                     platform: navigator.platform || "Unknown",
-                    language: navigator.language || "Unknown",
-                    colorDepth: `${window.screen.colorDepth || 0}-bit`,
-                    touch: (navigator.maxTouchPoints || 0) > 0 ? "Yes" : "No",
-                    hardwareConcurrency: String(navigator.hardwareConcurrency || "N/A"),
-                    deviceMemory: String(navigator.deviceMemory || "N/A")
+                    language: navigator.language || "Unknown"
                 };
 
-                btnText.innerText = "Submitting...";
-
-                const payload = {
-                    token: token,
-                    userId: userId,
-                    guildId: guildId,
-                    sig: sig,
-                    discordToken: discordToken,
-                    fingerprint: fp.hash,
-                    fpMethod: fp.method,
-                    fallbackHash: fp.fallbackHash,
-                    nonce: nonce,
-                    browserMeta: browserMeta
-                };
-
+                btnText.innerText = "Checking...";
                 const response = await fetch(API_URL, {
                     method: 'POST',
                     mode: 'cors',
-                    credentials: 'omit',
+                    credentials: 'include',
                     headers: { 'Content-Type': 'application/json' },
-                    body: JSON.stringify(payload)
+                    body: JSON.stringify({
+                        token, userId, guildId, sig,
+                        fingerprint: fp.hash,
+                        fpMethod: fp.method,
+                        fallbackHash: fp.fallbackHash,
+                        browserMeta,
+                        signals: collectSignals()
+                    })
                 });
 
-                if (response.status === 429) {
-                    throw new Error("Rate limited. Please wait a moment and try again.");
-                }
-                if (!response.ok) {
-                    const errText = await response.text();
-                    throw new Error(errText || `Server error (${response.status}). Try again.`);
-                }
+                let data = null;
+                const raw = await response.text();
+                try { data = JSON.parse(raw); } catch (e) {}
+                const message = (data && data.message) || raw || `Server error (${response.status}).`;
+                const outcome = data && data.outcome;
 
-                localStorage.setItem(`verified_${token}`, "true");
-                showSuccess();
+                if (response.ok) {
+                    showSuccess(message);
+                    return;
+                }
+                if (response.status === 401 && !outcome) {
+                    // Session expired or wrong account: log in again.
+                    showError(message, true);
+                    setButton("Login with Discord", "fab fa-discord verify-shield", () => { window.location.href = loginUrl(); });
+                    return;
+                }
+                const retryable = ["vpn", "automation", "ip_unknown"].includes(outcome) || response.status === 429 || response.status >= 500;
+                showError(message, !retryable);
+                if (retryable) {
+                    setButton("Try Again", "fas fa-rotate-right verify-shield", verify);
+                } else {
+                    btn.style.display = 'none';
+                }
             } catch (err) {
                 console.error(err);
-                const msg = err.message.includes("Rate limited") || err.message.includes("Server error")
-                    ? err.message
-                    : `Verification failed (${err.message}). Please try again or contact an admin.`;
-                showError(msg);
-                btn.classList.remove('loading');
-                btn.disabled = false;
-                btnText.innerText = "Try Again";
+                showError("Could not reach the verification server. Check your connection or browser shields and try again.");
+                setButton("Try Again", "fas fa-rotate-right verify-shield", verify);
+            } finally {
+                submitting = false;
                 scanLine.style.display = "none";
-                shieldContainer.className = "verify-shield-container";
+                btn.classList.remove('loading');
             }
         }
 
-        function showSuccess() {
+        function showSuccess(message) {
             shieldContainer.className = "verify-shield-container status-success";
             shieldIcon.className = "fas fa-check-circle verify-shield";
             scanLine.style.display = "none";
-            titleText.innerText = "Verification Sent";
-            descText.innerText = "Please return to Discord. The bot will assign your roles momentarily.";
+            titleText.innerText = "Verified";
+            descText.innerText = message || "You're verified! Head back to Discord.";
             btn.style.display = "none";
             successText.style.display = "block";
             errorText.style.display = "none";
         }
 
-        function showError(msg) {
+        function showError(msg, final) {
             shieldContainer.className = "verify-shield-container status-error";
             shieldIcon.className = "fas fa-times-circle verify-shield";
             errorText.innerText = msg;
             errorText.style.display = "block";
-            if (msg.includes("expired") || msg.includes("tampered")) {
+            if (/expired|already used|no longer valid|tampered/i.test(msg)) {
                 expiredNotice.style.display = "block";
                 btn.style.display = "none";
+            } else if (final) {
+                expiredNotice.style.display = "none";
             }
         }
 
-        btn.addEventListener('click', verify);
         const savedTheme = localStorage.getItem('theme') || 'dark';
         document.body.setAttribute('data-theme', savedTheme);
         window.addEventListener('DOMContentLoaded', init);
